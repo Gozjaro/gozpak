@@ -30,6 +30,7 @@ use gozpak_build::manifest::Manifest;
 use gozpak_build::pack::{list_files, rootfs_sha256};
 use gozpak_core::{InstalledDb, VersionRel};
 use gozpak_recipe::glob::glob_match;
+use gozpak_recipe::HOOK_REGISTRY;
 use gozpak_repo::BinaryEntry;
 
 /// One install-side error.
@@ -344,9 +345,10 @@ pub fn parse_hooks(post: &[toml::Value]) -> Vec<Hook> {
 /// list for `match` filtering; hooks whose filter matches no file are
 /// dropped.
 ///
-/// The result is sorted by `(name, match_filter)`: hook execution order
-/// is deterministic and independent of the package order on the command
-/// line (`install a b` and `install b a` plan the same transaction).
+/// The result is sorted by registry position (`HOOK_REGISTRY` order),
+/// then `match_filter`: hook execution order is deterministic,
+/// independent of the package order on the command line, and lets
+/// `initramfs` run before `grub-mkconfig`.
 pub fn transaction_hooks(
     packages: &[(Manifest, &Vec<String>)],
 ) -> Vec<Hook> {
@@ -369,20 +371,39 @@ pub fn transaction_hooks(
         .into_iter()
         .map(|(name, match_filter)| Hook { name, match_filter })
         .collect();
-    out.sort();
+    out.sort_by(|a, b| {
+        (hook_rank(&a.name), &a.name, &a.match_filter)
+            .cmp(&(hook_rank(&b.name), &b.name, &b.match_filter))
+    });
     out
 }
 
-/// The registry hook name → the system command it drives.
-pub fn hook_command(name: &str) -> Option<&'static str> {
+/// A hook's position in the registry (unknown names sort last).
+fn hook_rank(name: &str) -> usize {
+    HOOK_REGISTRY
+        .iter()
+        .position(|h| *h == name)
+        .unwrap_or(HOOK_REGISTRY.len())
+}
+
+/// Where the `grub-mkconfig` hook writes the generated config.
+pub const GRUB_CFG: &str = "/boot/grub/grub.cfg";
+
+/// The registry hook name → the system command (argv) it drives.
+pub fn hook_command(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "ldconfig" => "ldconfig",
-        "update-mime-database" => "update-mime-database",
-        "gdk-pixbuf-query-loaders" => "gdk-pixbuf-query-loaders",
-        "desktop-database" => "desktop-file-update",
-        "fontconfig" => "fc-cache",
-        "shared-mime-info" => "update-mime-database",
-        "grub-mkconfig" => "grub-mkconfig",
+        "ldconfig" => &["ldconfig"],
+        "update-mime-database" => &["update-mime-database"],
+        "gdk-pixbuf-query-loaders" => &["gdk-pixbuf-query-loaders"],
+        "desktop-database" => &["desktop-file-update"],
+        "fontconfig" => &["fc-cache"],
+        "shared-mime-info" => &["update-mime-database"],
+        // Rebuilds /boot/initrd-<kver>.img for installed kernels that
+        // lack one or whose initrd is older than the kernel (shipped
+        // by the linux package).
+        "initramfs" => &["gozjaro-update-initramfs"],
+        // Without -o, grub-mkconfig only prints the config to stdout.
+        "grub-mkconfig" => &["grub-mkconfig", "-o", GRUB_CFG],
         _ => return None,
     })
 }
@@ -413,10 +434,13 @@ pub fn run_hooks(root: &Path, hooks: &[Hook]) -> Vec<HookOutcome> {
                     reason: "unknown registry hook".into(),
                 };
             };
-            let mut argv = vec![cmd];
+            let mut argv: Vec<&str> = Vec::with_capacity(cmd.len() + 2);
             if chrooted {
-                argv = vec!["chroot", root.to_str().unwrap(), cmd];
+                argv.push("chroot");
+                argv.push(root.to_str().unwrap());
             }
+            argv.extend_from_slice(cmd);
+            let cmd = cmd[0];
             let status = match std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .status()
@@ -749,8 +773,9 @@ rootfs_sha256 = ""
         let b_files: Vec<String> = vec!["usr/lib/libb.so".into()];
         let hooks = transaction_hooks(&[(m1.clone(), &a_files), (m2.clone(), &b_files)]);
         // ldconfig declared twice → planned once; fontconfig once.
+        // Registry order: ldconfig before fontconfig.
         let names: Vec<_> = hooks.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, vec!["fontconfig", "ldconfig"]);
+        assert_eq!(names, vec!["ldconfig", "fontconfig"]);
 
         // grub-mkconfig is a registry hook (linux-kernel packages declare it).
         let m3 = manifest_with_hooks(
@@ -763,7 +788,34 @@ rootfs_sha256 = ""
             hooks3.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
             vec!["grub-mkconfig"]
         );
-        assert!(hook_command("grub-mkconfig").is_some());
+        assert_eq!(
+            hook_command("grub-mkconfig"),
+            Some(&["grub-mkconfig", "-o", "/boot/grub/grub.cfg"][..])
+        );
+    }
+
+    #[test]
+    fn initramfs_runs_before_grub_mkconfig() {
+        // A kernel package declares both; the plan must build the initrd
+        // first so grub-mkconfig can reference it, regardless of the
+        // order they are declared in.
+        let m = manifest_with_hooks(
+            "linux",
+            vec![
+                toml::Value::String("grub-mkconfig".into()),
+                toml::Value::String("initramfs".into()),
+            ],
+        );
+        let files: Vec<String> = vec!["boot/vmlinuz-7.3.5".into()];
+        let hooks = transaction_hooks(&[(m, &files)]);
+        assert_eq!(
+            hooks.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(),
+            vec!["initramfs", "grub-mkconfig"]
+        );
+        assert_eq!(
+            hook_command("initramfs"),
+            Some(&["gozjaro-update-initramfs"][..])
+        );
     }
 
     #[test]
