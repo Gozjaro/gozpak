@@ -1,14 +1,13 @@
-# gozpak (Rust) — M2b
+# gozpak (Rust)
 
 Rust rewrite of the Gozjaro `gozpak` package manager. Tracked as
 [gozjaro-bootstrap#93](https://github.com/Gozjaro/gozjaro-bootstrap/issues/93)
 (milestone 26.11). This is the **active** implementation; the shell
 `gozpak` v6.0.0 in the repository root is deprecated.
 
-Current phase: **M2b** — build, binary repositories (sync / fetch / get) and
-install are implemented; `remove`, `update`, `upgrade`, `download` and
-`alternatives` are still stubs (see [Commands](#commands) and the
-[roadmap](#m2m3-roadmap)).
+Build, binary repositories (sync / fetch / get), install, `remove`,
+`update`/`upgrade`, `download` and `alternatives` are implemented (see
+[Commands](#commands) and the [roadmap](#m2m3-roadmap)).
 
 ## Workspace layout
 
@@ -44,7 +43,10 @@ in-house FIPS 180-4 implementation.
 | `fetch` (f) | implemented — download `.gpkg` files to the cache, no install |
 | `get` (g) / `install` (i) | implemented — dependency closure (incl. `provides`) in topological order, unpack + tree-hash verify, deps/conflicts gate, config backups, hooks, DB record |
 | `index-build`, `sign`, `keygen` | implemented — packaging-host tools for publishing a signed repository |
-| `remove`/`download`/`update`/`upgrade`/`alternatives` | stubs — log `not implemented`, exit 1 |
+| `remove` (r) | implemented — dependents check, `pre-remove` hook, manifest files (modified `/etc` files kept), DB record, post-hooks |
+| `download` (d) | implemented — fetch + checksum-verify recipe sources into `<cache>/gozpak/sources`, no build |
+| `update` (u) / `upgrade` (U) | implemented — `update` syncs first; installs newer versions, then deletes files the old version shipped and the new one does not (never under `etc/`, never files another package lists) |
+| `alternatives` (a) | implemented — file conflicts at install go to `var/db/gozpak/choices`; `a` lists them, `a <pkg> <path>` (or `a -`) swaps one live |
 | unknown word | extension fallback — locates `gozpak-<word>` on `$PATH`, reports it, does not exec it yet |
 
 Global `-y`/`--yes` flag is parsed (recorded as `Ctx::yes`). Output style
@@ -104,10 +106,9 @@ cargo test           # unit + integration tests across all crates
 * **Done (M2a/M2b):** `build`/`repo-build` (`recipe.toml` → `.gpkg`),
   `sync`/`list-remote`/`fetch`/`get`/`install` with signed indices and
   dependency resolution, `index-build`/`sign`/`keygen`.
-* **M2 — remaining:** `remove` (read the per-package file list from the
-  installed DB, keep modified config files, refuse when reverse
-  dependencies exist), `update`/`upgrade` (via repo diffing), `download`,
-  `alternatives`, extension execution, TTY colors.
+* **Done (M2 remainder):** `remove`, `update`/`upgrade`, `download`,
+  `alternatives`.
+* **Remaining:** extension execution, TTY colors.
 * **M3 — migration & publishing:** `gozpak-recipe` migration tool that
   converts legacy 3-file recipes to `recipe.toml` (using
   `Recipe::load_legacy`), `repo-push`, per-repository signing keys.

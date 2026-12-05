@@ -40,13 +40,19 @@ pub enum Action {
     /// `keygen` — M2b: generate an ed25519 repo keypair (print the
     /// public key; the seed file goes on the packaging host only).
     KeyGen,
-    /// A command the shell version has but M2 only stubs out.
-    ///
-    /// remove, download, update, upgrade, alternatives.
-    Stub {
-        /// Canonical (full) command name, e.g. "remove".
-        name: &'static str,
-    },
+    /// `remove` — M3: remove installed packages (dependents check,
+    /// `pre-remove` hook, manifest files, DB record, post-hooks).
+    Remove,
+    /// `alternatives` — list the choices dir, or swap a choice live
+    /// (`<pkg> <path>`, or `-` for `pkg path` lines on stdin).
+    Alternatives,
+    /// `download` — fetch + verify a recipe's sources into the source
+    /// cache without building (shell `gozpak d`).
+    Download,
+    /// `update` — `sync` every configured repo, then `upgrade`.
+    Update,
+    /// `upgrade` — install newer versions from the cached indices.
+    Upgrade,
 }
 
 /// Parsed invocation.
@@ -152,11 +158,11 @@ fn resolve_action(raw: &str) -> Option<Action> {
         "index-build" => Action::IndexBuild,
         "sign" => Action::Sign,
         "keygen" => Action::KeyGen,
-        "remove" => Action::Stub { name: "remove" },
-        "download" => Action::Stub { name: "download" },
-        "update" => Action::Stub { name: "update" },
-        "upgrade" => Action::Stub { name: "upgrade" },
-        "alternatives" => Action::Stub { name: "alternatives" },
+        "remove" => Action::Remove,
+        "download" => Action::Download,
+        "update" => Action::Update,
+        "upgrade" => Action::Upgrade,
+        "alternatives" => Action::Alternatives,
         _ => return None,
     })
 }
@@ -167,10 +173,6 @@ mod tests {
 
     fn v(s: &str) -> String {
         s.to_string()
-    }
-
-    fn is_stub(action: &Option<Action>) -> bool {
-        matches!(action, Some(Action::Stub { .. }))
     }
 
     #[test]
@@ -202,11 +204,35 @@ mod tests {
     }
 
     #[test]
-    fn stub_commands_resolve_to_stub() {
-        assert!(is_stub(&parse(&[v("r")]).action));
-        assert!(is_stub(&parse(&[v("U")]).action));
-        assert!(is_stub(&parse(&[v("alternatives")]).action));
-        assert!(is_stub(&parse(&[v("d")]).action));
+    fn remove_resolves_to_action() {
+        assert_eq!(parse(&[v("r")]).action, Some(Action::Remove));
+        assert_eq!(parse(&[v("remove")]).action, Some(Action::Remove));
+    }
+
+    #[test]
+    fn download_resolves_to_action() {
+        assert_eq!(parse(&[v("d")]).action, Some(Action::Download));
+        let p = parse(&[v("download"), v("zlib")]);
+        assert_eq!(p.action, Some(Action::Download));
+        assert_eq!(p.names, vec![v("zlib")]);
+    }
+
+    #[test]
+    fn alternatives_alias_and_full() {
+        assert_eq!(parse(&[v("a")]).action, Some(Action::Alternatives));
+        let p = parse(&[v("alternatives"), v("busybox"), v("/usr/bin/ls")]);
+        assert_eq!(p.action, Some(Action::Alternatives));
+        assert_eq!(p.names, vec![v("busybox"), v("/usr/bin/ls")]);
+        // `-` (stdin bulk form) is a plain argument, not a flag.
+        assert_eq!(parse(&[v("a"), v("-")]).names, vec![v("-")]);
+    }
+
+    #[test]
+    fn update_and_upgrade_resolve_to_actions() {
+        assert_eq!(parse(&[v("u")]).action, Some(Action::Update));
+        assert_eq!(parse(&[v("update")]).action, Some(Action::Update));
+        assert_eq!(parse(&[v("U")]).action, Some(Action::Upgrade));
+        assert_eq!(parse(&[v("upgrade")]).action, Some(Action::Upgrade));
     }
 
     #[test]

@@ -39,7 +39,7 @@ use gozpak_recipe::Recipe;
 
 pub use manifest::Manifest;
 pub use pack::Packed;
-pub use source::{stage, Work};
+pub use source::{download, stage, FetchState, Fetched, Work};
 
 /// Options for one build + pack run (all paths, no process env — the
 /// CLI layer resolves env to paths; tests pass explicit temp dirs).
