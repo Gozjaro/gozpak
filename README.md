@@ -77,13 +77,11 @@ gozpak build -b zlib # build only, keep DESTDIR, no .gpkg
 | `gozpak build <pkg…>` | `b` | ✅ | Build and pack `.gpkg` packages |
 | `gozpak checksum <pkg…>` | `c` | ✅ | Hash sources for a recipe |
 | `gozpak version` | `v` | ✅ | Print version |
-| `gozpak remove <pkg…>` | `r` | 🚧 stub | Remove packages |
-| `gozpak update` | `u` | 🚧 stub | Update repositories and the system |
-| `gozpak upgrade` | `U` | 🚧 stub | Upgrade installed packages |
-| `gozpak download <pkg…>` | `d` | 🚧 stub | Download sources |
-| `gozpak alternatives` | `a` | 🚧 stub | List and swap file alternatives |
-
-Stubs print `not implemented` and exit with status 1.
+| `gozpak remove <pkg…>` | `r` | ✅ | Remove packages (refuses if another package depends on them) |
+| `gozpak update` | `u` | ✅ | Sync repositories, then upgrade |
+| `gozpak upgrade` | `U` | ✅ | Upgrade installed packages from the synced indices |
+| `gozpak download <pkg…>` | `d` | ✅ | Download and verify sources without building |
+| `gozpak alternatives` | `a` | ✅ | List and swap file alternatives |
 
 ### Global flags
 

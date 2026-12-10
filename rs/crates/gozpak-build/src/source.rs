@@ -154,12 +154,7 @@ pub fn stage(recipe: &Recipe, work: &Work, cache: &Path) -> Result<PathBuf, Buil
                         pkg: pkg.to_string(),
                         repo: repo.clone(),
                     })?;
-                let name = repo
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(repo)
-                    .trim_end_matches(['/', '.'])
-                    .trim_end_matches(".git");
+                let name = git_checkout_name(repo);
                 let git_dir = work.extract.join(name);
                 if git_dir.exists() {
                     std::fs::remove_dir_all(&git_dir)?;
@@ -169,20 +164,7 @@ pub fn stage(recipe: &Recipe, work: &Work, cache: &Path) -> Result<PathBuf, Buil
                 // of it (no network) -- hermetic for chrooted builds,
                 // where the proxy path to the remote is flaky.
                 let cache_git = cache_path_for(pkg, cache, repo, None);
-                let cache_has_pin = cache_git.is_dir()
-                    && proc::run(
-                        pkg,
-                        &cache_git,
-                        "git",
-                        &[
-                            "rev-parse",
-                            "--verify",
-                            "--quiet",
-                            &format!("{}^{{commit}}", pin),
-                        ],
-                        &[],
-                    )
-                    .is_ok();
+                let cache_has_pin = git_has_commit(&cache_git, pin);
                 if cache_has_pin {
                     // A full local clone is fast and carries history, so
                     // the pin is reachable even when it is not the cache
@@ -196,45 +178,7 @@ pub fn stage(recipe: &Recipe, work: &Work, cache: &Path) -> Result<PathBuf, Buil
                     )?;
                     proc::run(pkg, &git_dir, "git", &["checkout", pin], &[])?;
                 } else {
-                    // Dumb-http hosts (pagure, gitea, older gitlab) reject
-                    // ; fall back to a full clone, where
-                    // pinned tags/commits are already local refs.
-                    if proc::run(
-                        pkg,
-                        &work.extract,
-                        "git",
-                        &["clone", "--depth", "1", repo, name],
-                        &[],
-                    )
-                    .is_err()
-                    {
-                        let _ = std::fs::remove_dir_all(&git_dir);
-                        proc::run(pkg, &work.extract, "git", &["clone", repo, name], &[])?;
-                    }
-                    // A pinned commit/tag is only in a depth-1 clone when it
-                    // is the remote default HEAD; fetch it explicitly if not.
-                    // A tag fetched without a refspec lands only in FETCH_HEAD,
-                    // so map it into the local refs/tags namespace explicitly.
-                    if proc::run(pkg, &git_dir, "git", &["checkout", pin], &[]).is_err() {
-                        let tag_fetch: &[&str] = &[
-                            "fetch",
-                            "--depth",
-                            "1",
-                            "origin",
-                            &format!("refs/tags/{pin}:refs/tags/{pin}"),
-                        ];
-                        if proc::run(pkg, &git_dir, "git", tag_fetch, &[]).is_err() {
-                            // Not a tag name (branch / commit): fetch it directly.
-                            proc::run(
-                                pkg,
-                                &git_dir,
-                                "git",
-                                &["fetch", "--depth", "1", "origin", pin],
-                                &[],
-                            )?;
-                        }
-                        proc::run(pkg, &git_dir, "git", &["checkout", pin], &[])?;
-                    }
+                    clone_pinned(pkg, &work.extract, name, repo, pin)?;
                     // Backfill the cache so the next build is hermetic.
                     if !cache_git.exists() {
                         if let Some(parent) = cache_git.parent() {
@@ -351,33 +295,22 @@ fn fetch(
         });
     };
     let dest = cache_path_for(pkg, cache, url, None);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    fetch_to(pkg, &dest, url, expected).map(|_| dest)
+}
 
+/// Download `url` to `dest` unless a copy with the expected sha256 is
+/// already there, then verify. Returns `true` when a download happened.
+fn fetch_to(pkg: &str, dest: &Path, url: &str, expected: &str) -> Result<bool, BuildError> {
     // Reuse a cached copy only when its hash already matches; otherwise
     // re-download (the cache may hold a stale or corrupted file).
-    let cached_ok = dest.is_file() && sha256_file_ok(&dest, expected);
+    let cached_ok = dest.is_file() && sha256_file_ok(dest, expected);
     if !cached_ok {
-        proc::run(
-            pkg,
-            dest.parent().unwrap_or_else(|| Path::new(".")),
-            "curl",
-            &[
-                "-fsSL",
-                "--retry",
-                "2",
-                "-o",
-                &dest.display().to_string(),
-                url,
-            ],
-            &[],
-        )?;
+        curl(pkg, dest, url)?;
     }
 
-    let got = sha256::hash_file(&dest).map_err(BuildError::Io)?;
+    let got = sha256::hash_file(dest).map_err(BuildError::Io)?;
     if got != expected.to_lowercase() {
-        std::fs::remove_file(&dest).ok();
+        std::fs::remove_file(dest).ok();
         return Err(BuildError::Sha256Mismatch {
             pkg: pkg.to_string(),
             url: url.to_string(),
@@ -385,7 +318,25 @@ fn fetch(
             got,
         });
     }
-    Ok(dest)
+    Ok(!cached_ok)
+}
+
+/// `curl -fsSL --retry 2 -o <dest> <url>` (creates `dest`'s parent; a
+/// partial file is removed on failure).
+fn curl(pkg: &str, dest: &Path, url: &str) -> Result<(), BuildError> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let r = proc::run(
+        pkg,
+        parent,
+        "curl",
+        &["-fsSL", "--retry", "2", "-o", &dest.display().to_string(), url],
+        &[],
+    );
+    if r.is_err() {
+        std::fs::remove_file(dest).ok();
+    }
+    r
 }
 
 fn sha256_file_ok(path: &Path, expected: &str) -> bool {
@@ -400,6 +351,289 @@ fn is_tarball(p: &Path) -> bool {
     };
     let name = name.to_string_lossy();
     TARBALL_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+/// The checkout directory name for a git source URL (`.../repo.git` ->
+/// `repo`).
+fn git_checkout_name(repo: &str) -> &str {
+    repo.rsplit('/')
+        .next()
+        .unwrap_or(repo)
+        .trim_end_matches(['/', '.'])
+        .trim_end_matches(".git")
+}
+
+/// Whether the git repository at `dir` (if any) already has `pin` as a
+/// commit (quiet: the resolved hash is not echoed).
+fn git_has_commit(dir: &Path, pin: &str) -> bool {
+    dir.is_dir()
+        && std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", &format!("{pin}^{{commit}}")])
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+}
+
+/// Clone `repo` into `parent/name` and check out `pin` (shallow when the
+/// host allows it, with tag/commit fallbacks).
+fn clone_pinned(
+    pkg: &str,
+    parent: &Path,
+    name: &str,
+    repo: &str,
+    pin: &str,
+) -> Result<(), BuildError> {
+    let git_dir = parent.join(name);
+    // Dumb-http hosts (pagure, gitea, older gitlab) reject shallow
+    // clones; fall back to a full clone, where pinned tags/commits are
+    // already local refs.
+    if proc::run(pkg, parent, "git", &["clone", "--depth", "1", repo, name], &[]).is_err() {
+        let _ = std::fs::remove_dir_all(&git_dir);
+        proc::run(pkg, parent, "git", &["clone", repo, name], &[])?;
+    }
+    // A pinned commit/tag is only in a depth-1 clone when it is the
+    // remote default HEAD; fetch it explicitly if not. A tag fetched
+    // without a refspec lands only in FETCH_HEAD, so map it into the
+    // local refs/tags namespace explicitly.
+    if proc::run(pkg, &git_dir, "git", &["checkout", pin], &[]).is_err() {
+        let tag_fetch: &[&str] = &[
+            "fetch",
+            "--depth",
+            "1",
+            "origin",
+            &format!("refs/tags/{pin}:refs/tags/{pin}"),
+        ];
+        if proc::run(pkg, &git_dir, "git", tag_fetch, &[]).is_err() {
+            // Not a tag name (branch / commit): fetch it directly.
+            proc::run(pkg, &git_dir, "git", &["fetch", "--depth", "1", "origin", pin], &[])?;
+        }
+        proc::run(pkg, &git_dir, "git", &["checkout", pin], &[])?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `gozpak download`: fill the source cache without building.
+// ---------------------------------------------------------------------------
+
+/// How one source was satisfied by [`download`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchState {
+    /// Fetched over the network (or `file://`) into the cache.
+    Downloaded,
+    /// Already in the cache (hash matched / git pin present): no fetch.
+    Cached,
+    /// A local file or directory next to the recipe (nothing to fetch).
+    Local,
+}
+
+/// One source handled by [`download`].
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    /// The source as written in the recipe, markers substituted.
+    pub source: String,
+    /// Where it lives on disk (cache file, git cache clone, local path).
+    pub path: PathBuf,
+    pub state: FetchState,
+    /// The sha256 that was checked, or `None` when nothing was verified
+    /// (git sources, local directories/patches, legacy `SKIP` or missing
+    /// checksum lines).
+    pub sha256: Option<String>,
+}
+
+/// Download every source of `recipe` into `cache` without staging or
+/// building anything (the shell `gozpak d` / `pkg_source`).
+///
+/// - Remote files land at the same cache path the build stage reads
+///   from and are sha256-verified. TOML recipes must declare a sha256
+///   (same rule as the build); legacy recipes are verified against their
+///   `checksums` file, and a `SKIP`/missing line downloads unverified
+///   (shell parity; a cached copy is then reused as-is).
+/// - Local files are checked for existence and verified when a checksum
+///   is declared; TOML patches only need to exist.
+/// - Git sources must be pinned; the pinned ref is cloned into the
+///   git-source cache the build stage reuses (a cache clone without the
+///   pin is replaced).
+///
+/// Errors stop at the first failing source.
+pub fn download(recipe: &Recipe, cache: &Path) -> Result<Vec<Fetched>, BuildError> {
+    let subst = Subst::from_recipe(&recipe.name, &recipe.version, recipe.epoch);
+    let pkg = recipe.name.as_str();
+    let legacy = recipe.kind == RecipeKind::Legacy;
+
+    // Legacy `checksums`: one line per non-git source line, in order
+    // (`SKIP` = do not verify).
+    let mut legacy_sums = recipe.checksums.iter().map(|s| s.trim());
+    let mut next_legacy_sum = || -> Option<String> {
+        legacy_sums
+            .next()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("SKIP"))
+            .map(str::to_lowercase)
+    };
+
+    let mut out = Vec::new();
+    for src in &recipe.sources {
+        match src {
+            Source::Files { files } => {
+                for f in files {
+                    let url = if legacy {
+                        subst.apply_shell(&f.url)
+                    } else {
+                        subst.apply(&f.url)
+                    };
+                    let declared = if legacy {
+                        next_legacy_sum()
+                    } else {
+                        f.sha256.as_ref().map(|s| s.to_lowercase())
+                    };
+                    if url.contains("://") {
+                        out.push(download_remote(pkg, cache, &url, f.dest.as_deref(), declared, legacy)?);
+                    } else {
+                        if !legacy && declared.is_none() {
+                            return Err(BuildError::MissingSha256 {
+                                pkg: pkg.to_string(),
+                                url,
+                            });
+                        }
+                        let p = resolve_local_path(recipe, Path::new(&url));
+                        if !p.is_file() {
+                            return Err(BuildError::MissingLocal {
+                                pkg: pkg.to_string(),
+                                path: p,
+                            });
+                        }
+                        verify(pkg, &p, declared.as_deref())?;
+                        out.push(Fetched {
+                            source: url,
+                            path: p,
+                            state: FetchState::Local,
+                            sha256: declared,
+                        });
+                    }
+                }
+            }
+            Source::Git { repo, pin } => {
+                let pin = pin
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or(BuildError::UnpinnedGitRef {
+                        pkg: pkg.to_string(),
+                        repo: repo.clone(),
+                    })?;
+                let cache_git = cache_path_for(pkg, cache, repo, None);
+                let state = if git_has_commit(&cache_git, pin) {
+                    FetchState::Cached
+                } else {
+                    if cache_git.exists() {
+                        std::fs::remove_dir_all(&cache_git)?;
+                    }
+                    let parent = cache_git.parent().unwrap_or(cache);
+                    std::fs::create_dir_all(parent)?;
+                    let name = cache_git
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| git_checkout_name(repo).to_string());
+                    if let Err(e) = clone_pinned(pkg, parent, &name, repo, pin) {
+                        // Never leave a half clone for the build to trust.
+                        let _ = std::fs::remove_dir_all(&cache_git);
+                        return Err(e);
+                    }
+                    FetchState::Downloaded
+                };
+                out.push(Fetched {
+                    source: format!("{repo}#{pin}"),
+                    path: cache_git,
+                    state,
+                    sha256: None,
+                });
+            }
+            Source::Local { path } => {
+                let p = resolve_local_path(recipe, path);
+                if !p.exists() {
+                    return Err(BuildError::MissingLocal {
+                        pkg: pkg.to_string(),
+                        path: p,
+                    });
+                }
+                // Legacy local *file* lines own a checksums line (the
+                // shell's pkg_checksum_gen skips git sources and
+                // directories); TOML patches carry no checksum.
+                let declared = if legacy && p.is_file() {
+                    next_legacy_sum()
+                } else {
+                    None
+                };
+                verify(pkg, &p, declared.as_deref())?;
+                out.push(Fetched {
+                    source: path.display().to_string(),
+                    path: p,
+                    state: FetchState::Local,
+                    sha256: declared,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One remote file source for [`download`].
+fn download_remote(
+    pkg: &str,
+    cache: &Path,
+    url: &str,
+    dest_subdir: Option<&str>,
+    declared: Option<String>,
+    legacy: bool,
+) -> Result<Fetched, BuildError> {
+    let fetched = |path: PathBuf, downloaded: bool, sha256: Option<String>| Fetched {
+        source: url.to_string(),
+        path,
+        state: if downloaded {
+            FetchState::Downloaded
+        } else {
+            FetchState::Cached
+        },
+        sha256,
+    };
+    if !legacy {
+        // TOML: exactly the build stage's cache path + sha256 rule.
+        let Some(sum) = declared else {
+            return Err(BuildError::MissingSha256 {
+                pkg: pkg.to_string(),
+                url: url.to_string(),
+            });
+        };
+        let dest = cache_path_for(pkg, cache, url, None);
+        let downloaded = fetch_to(pkg, &dest, url, &sum)?;
+        return Ok(fetched(dest, downloaded, Some(sum)));
+    }
+    // Legacy: the shell layout honours the optional second `sources`
+    // column as a cache subdirectory.
+    let dest = cache_path_for(pkg, cache, url, dest_subdir);
+    match declared {
+        Some(sum) => {
+            let downloaded = fetch_to(pkg, &dest, url, &sum)?;
+            Ok(fetched(dest, downloaded, Some(sum)))
+        }
+        None => {
+            let downloaded = !dest.is_file();
+            if downloaded {
+                curl(pkg, &dest, url)?;
+            }
+            Ok(fetched(dest, downloaded, None))
+        }
+    }
+}
+
+fn resolve_local_path(recipe: &Recipe, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        recipe.dir.join(path)
+    }
 }
 
 #[cfg(test)]
@@ -601,6 +835,33 @@ mod tests {
         let srcdir = stage(&recipe, &work, &t.join("cache")).unwrap();
         let patched = std::fs::read_to_string(srcdir.join("file.txt")).unwrap();
         assert_eq!(patched, "line one\nline two patched\n");
+    }
+
+    /// Legacy `checksums` lines map to local *file* sources only (shell
+    /// `pkg_checksum_gen` skips directories and git lines).
+    #[test]
+    fn download_legacy_checksums_skip_directories() {
+        let t = temp("dl-legacy-map");
+        let dir = t.join("pkg");
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a\n").unwrap();
+        std::fs::write(dir.join("version"), "1 1\n").unwrap();
+        std::fs::write(dir.join("sources"), "files\na.txt\n").unwrap();
+        std::fs::write(dir.join("checksums"), format!("{}\n", sha256::hash_hex(b"a\n"))).unwrap();
+        let recipe = Recipe::load(&dir).unwrap();
+        let got = download(&recipe, &t.join("cache")).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].sha256, None, "directory: no checksum line");
+        assert_eq!(got[1].sha256.as_deref(), Some(sha256::hash_hex(b"a\n").as_str()));
+        assert!(got.iter().all(|f| f.state == FetchState::Local));
+
+        // A wrong line for the file is caught.
+        std::fs::write(dir.join("checksums"), format!("{}\n", "f".repeat(64))).unwrap();
+        let recipe = Recipe::load(&dir).unwrap();
+        assert!(matches!(
+            download(&recipe, &t.join("cache")),
+            Err(BuildError::Sha256Mismatch { .. })
+        ));
     }
 
     #[test]

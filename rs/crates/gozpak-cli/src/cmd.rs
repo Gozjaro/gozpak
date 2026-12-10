@@ -1,5 +1,5 @@
-//! M1 command implementations: version, list, search, checksum, usage,
-//! and the not-implemented stubs. M2a adds `build`/`repo-build`
+//! M1 command implementations: version, list, search, checksum, usage.
+//! M2a adds `build`/`repo-build`
 //! (stage + build + pack via `gozpak-build`). M2b adds the binary-repo
 //! side: `sync`/`list-remote`/`fetch`/`get`/`install` (verified
 //! index + `.gpkg` install) and the packaging-host tools
@@ -40,12 +40,6 @@ pub fn usage() {
     log_line("Global flags:", "");
     log_line("  -y, --yes  Skip all confirmation prompts", "");
     log_line("  -b         (repo-build only) build only, skip the pack step", "");
-    log_line("", "");
-    log_line(
-        "M2b note: sync/list-remote/fetch/get/install/index-build/sign/\
-         keygen are implemented; remove/download/update/upgrade/alternatives are stubs.",
-        "",
-    );
 }
 
 /// `l`/`list` — list installed packages (or specific ones) from the DB.
@@ -370,7 +364,7 @@ fn resolve_wanted(
 /// and registers bottom-up. A dependency that no index entry provides
 /// dies with a clear message; an unparseable constraint dies the same
 /// way instead of surfacing at the final gate.
-fn resolve_closure(
+pub(crate) fn resolve_closure(
     seed: Vec<gozpak_repo::BinaryEntry>,
     entries: &[gozpak_repo::BinaryEntry],
     installed: &gozpak_install::InstalledList,
@@ -603,6 +597,9 @@ pub fn install(ctx: &Ctx, names: &[String]) -> i32 {
         staged.push(s);
     }
 
+    // 3b: files another package owns become alternatives (choices).
+    crate::alternatives::convert_staged(ctx, &mut staged);
+
     // 4: install the trees.
     let mut pkgnew_all = Vec::new();
     for s in &staged {
@@ -637,6 +634,8 @@ pub fn install(ctx: &Ctx, names: &[String]) -> i32 {
     for s in &staged {
         let p = &s.manifest.package;
         record_install(db, &p.name, &p.version, &p.release, &s.manifest.manifest.files)
+            .unwrap_or_else(|e| die(&p.name, &format!("db record: {e}")));
+        gozpak_install::remove::record_remove_meta(db, s)
             .unwrap_or_else(|e| die(&p.name, &format!("db record: {e}")));
         log_line(&p.name, &format!("installed {}-{}", p.version, p.release));
     }
@@ -707,24 +706,11 @@ pub fn keygen(_ctx: &Ctx, names: &[String]) -> i32 {
     0
 }
 
-/// `pkg_order`-free stub for M2/M3 commands. Mirrors the shell log style
-/// and exits 1.
-pub fn stub(name: &str, names: &[String]) -> i32 {
-    if names.is_empty() {
-        log_line(name, &format!("'gozpak {name}' not implemented in M1"));
-    } else {
-        for n in names {
-            log_line(n, &format!("'gozpak {name}' not implemented in M1"));
-        }
-    }
-    1
-}
-
 /// Shell parity: when a non-`list` command gets zero package arguments,
 /// use the basename of the current directory as the package name and add
 /// its parent to the search path (this is how `gozpak c` works from
 /// inside a recipe directory).
-fn pwd_fallback(names: &[String]) -> (Vec<String>, Option<PathBuf>) {
+pub(crate) fn pwd_fallback(names: &[String]) -> (Vec<String>, Option<PathBuf>) {
     if !names.is_empty() {
         return (names.to_vec(), None);
     }

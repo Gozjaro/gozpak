@@ -22,6 +22,11 @@
 //!    (the same hook+match declared by two packages runs once).
 //! 6. [`record_install`] — update the installed DB
 //!    (`<db>/<pkg>/version` + `manifest`).
+//!
+//! File conflicts with other installed packages become *alternatives*
+//! (see [`alternatives`]) before step 4.
+
+pub mod alternatives;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -32,6 +37,8 @@ use gozpak_core::{InstalledDb, VersionRel};
 use gozpak_recipe::glob::glob_match;
 use gozpak_recipe::HOOK_REGISTRY;
 use gozpak_repo::BinaryEntry;
+
+pub mod remove;
 
 /// One install-side error.
 #[derive(Debug)]
@@ -559,8 +566,8 @@ pub fn record_install(
     Ok(dir)
 }
 
-/// Remove one package's DB record (`gozpak remove` is M3; this is the
-/// primitive it will call).
+/// Remove one package's DB record (the last step of `gozpak remove`,
+/// see [`remove`]).
 pub fn forget_install(db: &InstalledDb, name: &str) -> Result<(), InstallError> {
     let dir = db.pkg_dir(name);
     if dir.is_dir() {
